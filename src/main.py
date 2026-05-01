@@ -1,6 +1,5 @@
 from collections import deque
 import cv2
-from math import radians, sin
 
 from navigations.navigation import Navigation
 from camera.camera import Camera
@@ -13,6 +12,8 @@ from motors.motor import DualMotorController
 SPEED = 0.3
 TURN_ANGLE = 90
 TOLERANCE = 5  # degrees
+HEADING_KP = 0.01
+MAX_HEADING_ADJUST = 0.2  # max speed delta for heading correction
 
 
 # =========================
@@ -39,8 +40,37 @@ heading_buffer = deque(maxlen=5)
 
 def get_filtered_heading(nav):
     h = nav.get_heading()
+    if h is None:
+        return sum(heading_buffer) / len(heading_buffer) if heading_buffer else None
     heading_buffer.append(h)
     return sum(heading_buffer) / len(heading_buffer)
+
+
+def heading_correction(target, current):
+    error = angle_diff(target, current)
+    return max(-MAX_HEADING_ADJUST, min(MAX_HEADING_ADJUST, HEADING_KP * error))
+
+
+def drive_straight(motor, target_heading, speed, reverse=False):
+    if target_heading is None:
+        return
+
+    current = get_filtered_heading(nav)
+    if current is None:
+        return
+
+    correction = heading_correction(target_heading, current)
+
+    if reverse:
+        left_speed = max(0, speed - correction)
+        right_speed = max(0, speed + correction)
+        motor.set_left(left_speed, 1)
+        motor.set_right(right_speed, 1)
+    else:
+        left_speed = max(0, speed + correction)
+        right_speed = max(0, speed - correction)
+        motor.set_left(left_speed, 0)
+        motor.set_right(right_speed, 0)
 
 
 # =========================
@@ -56,6 +86,7 @@ detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
 
 movement_state = "forward"
 last_state = None
+heading_target = None
 last_ids = None  # Track last detected IDs to avoid redundant drawing
 
 
@@ -108,9 +139,13 @@ try:
                     motor.stop()
 
                 case "forward":
+                    heading_target = get_filtered_heading(nav)
+                    print(f"START FORWARD HEADING: {heading_target:.2f}")
                     motor.forward(SPEED)
 
                 case "reverse":
+                    heading_target = get_filtered_heading(nav)
+                    print(f"START REVERSE HEADING: {heading_target:.2f}")
                     motor.reverse(SPEED)
 
                 case "left":
@@ -132,7 +167,7 @@ try:
 
                     motor.stop()
                     print("TURN LEFT DONE")
-
+                    heading_target = get_filtered_heading(nav)
                     movement_state = "forward"
 
 
@@ -155,10 +190,15 @@ try:
 
                     motor.stop()
                     print("TURN RIGHT DONE")
-
+                    heading_target = get_filtered_heading(nav)
                     movement_state = "forward"
 
             last_state = movement_state
+
+        if movement_state == "forward":
+            drive_straight(motor, heading_target, SPEED)
+        elif movement_state == "reverse":
+            drive_straight(motor, heading_target, SPEED, reverse=True)
 
         # =========================
         # DISPLAY (downscale for performance)
