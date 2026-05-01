@@ -1,5 +1,8 @@
 from collections import deque
 import cv2
+import multiprocessing as mp
+import queue
+import time
 
 from navigations.navigation import Navigation
 from camera.camera import Camera
@@ -51,7 +54,7 @@ def heading_correction(target, current):
     return max(-MAX_HEADING_ADJUST, min(MAX_HEADING_ADJUST, HEADING_KP * error))
 
 
-def drive_straight(motor, target_heading, speed, reverse=False):
+def drive_straight(motor, nav, target_heading, speed, reverse=False):
     if target_heading is None:
         return
 
@@ -73,150 +76,165 @@ def drive_straight(motor, target_heading, speed, reverse=False):
         motor.set_right(right_speed, 0)
 
 
-# =========================
-# INIT
-# =========================
-nav = Navigation()
-cam = Camera()
-motor = DualMotorController()
+def camera_worker(state_queue, stop_event):
+    cam = Camera()
+    aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    aruco_params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
 
-aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-aruco_params = cv2.aruco.DetectorParameters()
-detector = cv2.aruco.ArucoDetector(aruco_dict, aruco_params)
+    last_ids = None
 
-movement_state = "forward"
-last_state = None
-heading_target = None
-last_ids = None  # Track last detected IDs to avoid redundant drawing
+    try:
+        while not stop_event.is_set():
+            frame = cam.read()
+            if frame is None or getattr(frame, "size", 0) == 0:
+                continue
 
+            if len(frame.shape) == 3 and frame.shape[2] == 4:
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
 
-# =========================
-# MAIN LOOP
-# =========================
-try:
-    while True:
+            if len(frame.shape) != 3 or frame.shape[2] not in (1, 3):
+                continue
 
-        frame = cam.read()
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            corners, ids, _ = detector.detectMarkers(gray)
 
-        if frame is None or frame.size == 0:
-            continue
+            if ids is not None:
+                detected = set(ids.flatten())
+                for marker_id in detected:
+                    if marker_id in ID_TO_STATE:
+                        try:
+                            state_queue.put_nowait(ID_TO_STATE[marker_id])
+                        except queue.Full:
+                            pass
+                        break
 
-        # Fix alpha channel if present
-        if len(frame.shape) == 3 and frame.shape[2] == 4:
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+                ids_tuple = tuple(sorted(ids.flatten()))
+                if ids_tuple != last_ids:
+                    cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+                    last_ids = ids_tuple
 
-        if len(frame.shape) != 3 or frame.shape[2] not in (1, 3):
-            continue
+            display_frame = cv2.resize(frame, (320, 240))
+            cv2.imshow("RiceRaker Feed", display_frame)
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        corners, ids, _ = detector.detectMarkers(gray)
-
-        if ids is not None:
-            detected = set(ids.flatten())
-
-            for marker_id in detected:
-                if marker_id in ID_TO_STATE:
-                    movement_state = ID_TO_STATE[marker_id]
-                    break
-
-            # Only draw markers when IDs change (avoid redundant drawing)
-            ids_tuple = tuple(sorted(ids.flatten())) if ids is not None else None
-            if ids_tuple != last_ids:
-                cv2.aruco.drawDetectedMarkers(frame, corners, ids)
-                last_ids = ids_tuple
-
-        # =========================
-        # APPLY MOVEMENT
-        # =========================
-        if movement_state != last_state:
-
-            print("STATE:", movement_state)
-
-            match movement_state:
-
-                case "stop":
-                    motor.stop()
-
-                case "forward":
-                    heading_target = get_filtered_heading(nav)
-                    print(f"START FORWARD HEADING: {heading_target:.2f}")
-                    motor.forward(SPEED)
-
-                case "reverse":
-                    heading_target = get_filtered_heading(nav)
-                    print(f"START REVERSE HEADING: {heading_target:.2f}")
-                    motor.reverse(SPEED)
-
-                case "left":
-                    print("TURNING LEFT")
-
-                    start = get_filtered_heading(nav)
-                    target = (start - TURN_ANGLE) % 360
-
-                    while True:
-                        current = get_filtered_heading(nav)
-                        diff = angle_diff(target, current)
-
-                        print(f"Target: {target:.2f}, Current: {current:.2f}, Diff: {diff:.2f}")
-
-                        if abs(diff) < TOLERANCE:
-                            break
-
-                        motor.turn_left(SPEED)
-
-                    motor.stop()
-                    print("TURN LEFT DONE")
-                    heading_target = get_filtered_heading(nav)
-                    movement_state = "forward"
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q") or key == 27:
+                stop_event.set()
+                try:
+                    state_queue.put_nowait("stop")
+                except queue.Full:
+                    pass
+                break
+            elif key == ord("s"):
+                try:
+                    state_queue.put_nowait("stop")
+                except queue.Full:
+                    pass
+    finally:
+        cam.release()
+        cv2.destroyAllWindows()
 
 
-                case "right":
-                    print("TURNING RIGHT")
+def get_next_state(state_queue):
+    try:
+        return state_queue.get_nowait()
+    except queue.Empty:
+        return None
 
-                    start = get_filtered_heading(nav)
-                    target = (start + TURN_ANGLE) % 360
 
-                    while True:
-                        current = get_filtered_heading(nav)
-                        diff = angle_diff(target, current)
+def main():
+    nav = Navigation()
+    motor = DualMotorController()
 
-                        print(f"Target: {target:.2f}, Current: {current:.2f}, Diff: {diff:.2f}")
+    movement_state = "forward"
+    last_state = None
+    heading_target = None
 
-                        if abs(diff) < TOLERANCE:
-                            break
+    state_queue = mp.Queue(maxsize=4)
+    stop_event = mp.Event()
+    camera_proc = mp.Process(target=camera_worker, args=(state_queue, stop_event), daemon=True)
+    camera_proc.start()
 
-                        motor.turn_right(SPEED)
+    try:
+        while not stop_event.is_set():
+            new_state = get_next_state(state_queue)
+            if new_state is not None:
+                movement_state = new_state
 
-                    motor.stop()
-                    print("TURN RIGHT DONE")
-                    heading_target = get_filtered_heading(nav)
-                    movement_state = "forward"
+            if movement_state != last_state:
+                print("STATE:", movement_state)
 
-            last_state = movement_state
+                match movement_state:
+                    case "stop":
+                        motor.stop()
+                    case "forward":
+                        heading_target = get_filtered_heading(nav)
+                        if heading_target is None:
+                            print("START FORWARD HEADING: unavailable")
+                        else:
+                            print(f"START FORWARD HEADING: {heading_target:.2f}")
+                        motor.forward(SPEED)
+                    case "reverse":
+                        heading_target = get_filtered_heading(nav)
+                        if heading_target is None:
+                            print("START REVERSE HEADING: unavailable")
+                        else:
+                            print(f"START REVERSE HEADING: {heading_target:.2f}")
+                        motor.reverse(SPEED)
+                    case "left":
+                        print("TURNING LEFT")
+                        start = get_filtered_heading(nav)
+                        target = (start - TURN_ANGLE) % 360
 
-        if movement_state == "forward":
-            drive_straight(motor, heading_target, SPEED)
-        elif movement_state == "reverse":
-            drive_straight(motor, heading_target, SPEED, reverse=True)
+                        while not stop_event.is_set():
+                            current = get_filtered_heading(nav)
+                            diff = angle_diff(target, current)
+                            print(f"Target: {target:.2f}, Current: {current:.2f}, Diff: {diff:.2f}")
+                            if abs(diff) < TOLERANCE:
+                                break
+                            motor.turn_left(SPEED)
 
-        # =========================
-        # DISPLAY (downscale for performance)
-        # =========================
-        # Resize to 320x240 for display only (processing stays at 640x480)
-        display_frame = cv2.resize(frame, (320, 240))
-        cv2.imshow("RiceRaker Feed", display_frame)
+                        motor.stop()
+                        print("TURN LEFT DONE")
+                        heading_target = get_filtered_heading(nav)
+                        movement_state = "forward"
+                    case "right":
+                        print("TURNING RIGHT")
+                        start = get_filtered_heading(nav)
+                        target = (start + TURN_ANGLE) % 360
 
-        key = cv2.waitKey(1) & 0xFF
+                        while not stop_event.is_set():
+                            current = get_filtered_heading(nav)
+                            diff = angle_diff(target, current)
+                            print(f"Target: {target:.2f}, Current: {current:.2f}, Diff: {diff:.2f}")
+                            if abs(diff) < TOLERANCE:
+                                break
+                            motor.turn_right(SPEED)
 
-        if key == ord('q') or key == 27:
-            break
-        elif key == ord('s'):
-            motor.stop()
+                        motor.stop()
+                        print("TURN RIGHT DONE")
+                        heading_target = get_filtered_heading(nav)
+                        movement_state = "forward"
 
-except KeyboardInterrupt:
-    pass
+                last_state = movement_state
 
-finally:
-    motor.stop()
-    cv2.destroyAllWindows()
+            if movement_state == "forward":
+                drive_straight(motor, nav, heading_target, SPEED)
+            elif movement_state == "reverse":
+                drive_straight(motor, nav, heading_target, SPEED, reverse=True)
+
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        stop_event.set()
+    finally:
+        motor.stop()
+        stop_event.set()
+        camera_proc.join(timeout=2)
+
+
+if __name__ == "__main__":
+    if mp.get_start_method(allow_none=True) != "spawn":
+        mp.set_start_method("spawn")
+    main()
+
+
